@@ -11,6 +11,16 @@ limits apply to their domain workflows. `billing-client-http` provides the HTTP
 implementation and Spring Boot auto-configuration for service-to-service calls
 to Billing.
 
+`BillingEntitlementsClient.require` (`POST .../entitlements/{product}/access`)
+answers only for an entitlement that grants access and refuses any other with
+`403 entitlement_inactive`. `BillingEntitlementsClient.get`
+(`GET /billing/subjects/{subjectId}/entitlements/{product}`) returns the
+subject's entitlement whatever its state, an ended trial or a `canceled`
+subscription included, so a product can show a lapsed subject a limited mode
+instead of refusing it. Both answer `404 entitlement_not_found` for a subject
+without an entitlement for the product and need the `billing:entitlement:read`
+authority.
+
 There is no product integration module yet. Add one only if real products repeat
 the same entitlement guard, checkout, or portal wiring beyond the existing
 client modules.

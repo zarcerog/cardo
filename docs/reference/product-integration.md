@@ -185,7 +185,7 @@ product's outbound service client:
 
 | Operation | Client method | Authority | Keycloak role on `billing` |
 | --- | --- | --- | --- |
-| Read or require a subject's entitlement | `require` | `billing:entitlement:read` | `entitlement:read` |
+| Read or require a subject's entitlement | `get`, `require` | `billing:entitlement:read` | `entitlement:read` |
 | Start a subject's trial of a product, once | `startTrial` | `billing:entitlement:trial` | `entitlement:trial` |
 | Set a subject's entitlement to the subscription the product billed | `setSubscription` | `billing:entitlement:subscription` | `entitlement:subscription` |
 
