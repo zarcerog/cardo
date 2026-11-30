@@ -24,6 +24,11 @@ final class HttpBillingEntitlementsClient implements BillingEntitlementsClient {
   }
 
   @Override
+  public BillingEntitlement get(UUID subjectId, String product) {
+    return toEntitlement(entitlements.getSubjectEntitlement(subjectId, product));
+  }
+
+  @Override
   public BillingEntitlement startTrial(
       UUID subjectId, String product, int trialDays, int tenantLimit, int seatLimit) {
     return toEntitlement(

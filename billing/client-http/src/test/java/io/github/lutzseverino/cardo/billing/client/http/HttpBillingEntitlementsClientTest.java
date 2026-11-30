@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.sun.net.httpserver.HttpServer;
 import io.github.lutzseverino.cardo.authorization.keycloak.KeycloakClientCredentialsTokenProvider;
 import io.github.lutzseverino.cardo.billing.client.BillingEntitlement;
 import io.github.lutzseverino.cardo.billing.client.BillingEntitlementStatus;
@@ -14,9 +15,14 @@ import io.github.lutzseverino.cardo.billing.client.http.generated.EntitlementRes
 import io.github.lutzseverino.cardo.billing.client.http.generated.SetSubscriptionRequest;
 import io.github.lutzseverino.cardo.billing.client.http.generated.StartTrialRequest;
 import io.github.lutzseverino.cardo.billing.client.http.generated.api.EntitlementsApi;
+import io.github.lutzseverino.cardo.common.api.ApiException;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -160,6 +166,126 @@ class HttpBillingEntitlementsClientTest {
     assertThat(entitlement.seatLimit()).isEqualTo(12);
     assertThat(entitlement.createdAt()).isEqualTo(createdAt);
     assertThat(entitlement.updatedAt()).isEqualTo(createdAt.plusHours(1));
+  }
+
+  @Test
+  void getsAnEndedTrialAcrossTheGeneratedClientBoundary() {
+    EntitlementsApi entitlements = mock(EntitlementsApi.class);
+    HttpBillingEntitlementsClient client = new HttpBillingEntitlementsClient(entitlements);
+    UUID subjectId = UUID.randomUUID();
+    OffsetDateTime createdAt = OffsetDateTime.parse("2026-11-01T09:00:00Z");
+    when(entitlements.getSubjectEntitlement(subjectId, "clinic"))
+        .thenReturn(
+            new EntitlementResponse()
+                .id(UUID.randomUUID())
+                .subjectId(subjectId)
+                .product("clinic")
+                .status(EntitlementResponse.StatusEnum.TRIALING)
+                .tenantLimit(1)
+                .seatLimit(3)
+                .trialEndsAt(createdAt.plusDays(14))
+                .createdAt(createdAt)
+                .updatedAt(createdAt));
+
+    BillingEntitlement entitlement = client.get(subjectId, "clinic");
+
+    verify(entitlements).getSubjectEntitlement(subjectId, "clinic");
+    verify(entitlements, org.mockito.Mockito.never())
+        .requireSubjectEntitlement(subjectId, "clinic");
+    assertThat(entitlement.status()).isEqualTo(BillingEntitlementStatus.TRIALING);
+    assertThat(entitlement.trialEndsAt()).isEqualTo(createdAt.plusDays(14));
+  }
+
+  @Test
+  void getsTheEntitlementWhateverItsStateOverHttp() throws IOException {
+    UUID subjectId = UUID.randomUUID();
+    AtomicReference<String> request = new AtomicReference<>();
+    HttpServer billing =
+        billingAnswering(
+            200,
+            """
+            {"id":"%s","subjectId":"%s","product":"clinic","status":"canceled",
+             "tenantLimit":1,"seatLimit":3,"currentPeriodEndsAt":"2026-11-01T09:00:00Z",
+             "createdAt":"2026-10-01T09:00:00Z","updatedAt":"2026-11-01T09:00:00Z"}
+            """
+                .formatted(UUID.randomUUID(), subjectId),
+            request);
+    try {
+      clientAgainst(billing)
+          .run(
+              application -> {
+                BillingEntitlement entitlement =
+                    tokenedClient(application).get(subjectId, "clinic");
+
+                assertThat(request.get())
+                    .isEqualTo(
+                        "GET /api/v1/billing/subjects/" + subjectId + "/entitlements/clinic");
+                assertThat(entitlement.status()).isEqualTo(BillingEntitlementStatus.CANCELED);
+                assertThat(entitlement.currentPeriodEndsAt())
+                    .isEqualTo(OffsetDateTime.parse("2026-11-01T09:00:00Z"));
+              });
+    } finally {
+      billing.stop(0);
+    }
+  }
+
+  @Test
+  void refusesASubjectWithoutAnEntitlementWithBillingsNotFound() throws IOException {
+    HttpServer billing =
+        billingAnswering(
+            404,
+            """
+            {"error":{"code":"entitlement_not_found","message":"Entitlement not found."}}
+            """,
+            new AtomicReference<>());
+    try {
+      clientAgainst(billing)
+          .run(
+              application ->
+                  assertThatThrownBy(
+                          () -> tokenedClient(application).get(UUID.randomUUID(), "clinic"))
+                      .isInstanceOfSatisfying(
+                          ApiException.class,
+                          error -> {
+                            assertThat(error.status()).isEqualTo(404);
+                            assertThat(error.code()).isEqualTo("entitlement_not_found");
+                          }));
+    } finally {
+      billing.stop(0);
+    }
+  }
+
+  private ApplicationContextRunner clientAgainst(HttpServer billing) {
+    return context.withPropertyValues(
+        "cardo.billing.client.base-url=http://localhost:"
+            + billing.getAddress().getPort()
+            + "/api/v1");
+  }
+
+  private BillingEntitlementsClient tokenedClient(
+      org.springframework.context.ApplicationContext application) {
+    when(application
+            .getBean(KeycloakClientCredentialsTokenProvider.class)
+            .clientCredentialsToken("billing"))
+        .thenReturn("billing-token");
+    return application.getBean(BillingEntitlementsClient.class);
+  }
+
+  private HttpServer billingAnswering(int status, String body, AtomicReference<String> request)
+      throws IOException {
+    HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+    server.createContext(
+        "/api/v1/billing/subjects/",
+        exchange -> {
+          request.set(exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath());
+          byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(status, bytes.length);
+          exchange.getResponseBody().write(bytes);
+          exchange.close();
+        });
+    server.start();
+    return server;
   }
 
   @Test
